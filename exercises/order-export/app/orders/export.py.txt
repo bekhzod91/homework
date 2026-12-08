@@ -1,0 +1,58 @@
+import csv
+import io
+from datetime import date
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.auth.deps import current_user
+from app.db import get_session
+from app.users.models import User
+
+router = APIRouter()
+
+MAX_RANGE_DAYS = 366
+
+
+@router.get("/shops/{shop_id}/orders/export")
+def export_orders(
+    shop_id: int,
+    date_from: date = Query(..., alias="from"),
+    date_to: date = Query(..., alias="to"),
+    status: str | None = None,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_session),
+):
+    if (date_to - date_from).days > MAX_RANGE_DAYS:
+        return Response("Range too long", status_code=400)
+
+    # keep a runaway export from holding a connection forever
+    session.execute(text("SET LOCAL statement_timeout = '30s'"))
+
+    sql = """
+        SELECT o.id, o.created_at, o.customer_name, p.name AS product, o.qty, o.total
+        FROM orders o JOIN products p ON p.id = o.product_id
+        WHERE o.shop_id = :shop_id
+            AND o.created_at >= :date_from AND o.created_at < :date_to
+    """
+    if status:
+        sql += f" AND o.status = '{status}'"
+    rows = session.execute(
+        text(sql), {"shop_id": shop_id, "date_from": date_from, "date_to": date_to}
+    ).all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["order_id", "created_at", "customer", "product", "qty", "total"])
+    for r in rows:
+        writer.writerow(
+            [r.id, r.created_at.isoformat(), r.customer_name, r.product, r.qty, f"{r.total:.2f}"]
+        )
+
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="orders-{shop_id}.csv"'},
+    )
